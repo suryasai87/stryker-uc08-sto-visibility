@@ -1,0 +1,110 @@
+# Stryker UC08 — End-to-end STO visibility. One bundle: the Databricks App + the refresh job.
+# Deploy with scripts/deploy.sh (builds the frontend, deploys, grants UC to the app SP, starts and verifies the app).
+bundle:
+  name: stryker-uc08-sto-visibility
+
+variables:
+  app_name:
+    description: Databricks App name (≤30 chars, workspace-global)
+    default: stryker-uc08-sto-visibility
+  catalog:
+    default: serverless_stable_bico5u_catalog
+  schema:
+    description: UC schema and Postgres schema owned by this app
+    default: stryker_uc08_sto_visibility
+  warehouse_id:
+    default: caa78c73ee203340
+  lakebase_project:
+    default: projects/stryker-demo
+  lakebase_branch:
+    default: projects/stryker-demo/branches/production
+  lakebase_database:
+    default: projects/stryker-demo/branches/production/databases/databricks-postgres
+  bootstrap_admins:
+    description: Comma-separated emails bootstrapped as app admins (defaults to whoever deploys)
+    default: ${workspace.current_user.userName}
+
+sync:
+  include:
+    - app/static/**
+  exclude:
+    - frontend/**
+    - .venv/**
+    - tests/**
+    - docs/**
+    - scripts/**
+    - "**/__pycache__/**"
+
+resources:
+  jobs:
+    refresh:
+      name: ${var.app_name}-refresh
+      description: Rebuild UC08 silver, gold and reconciliation from the landed SAP bronze, then verify (fails on any reconciliation FAIL).
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED
+      tasks:
+        - task_key: rebuild_medallion
+          spark_python_task:
+            python_file: pipeline/jobs/refresh_job.py
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "--schema", "${var.schema}", "--mode", "medallion"]
+          environment_key: default
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "3"
+      tags:
+        app: ${var.app_name}
+
+  apps:
+    sto_visibility:
+      name: ${var.app_name}
+      description: "Stryker UC08: end-to-end Stock Transfer Order visibility, reconciliation and exception workflow (SAP-style synthetic data)."
+      source_code_path: ./app
+      config:
+        command: ["python", "app.py"]
+        env:
+          - name: APP_NAME
+            value: ${var.app_name}
+          - name: UC_CATALOG
+            value: ${var.catalog}
+          - name: UC_SCHEMA
+            value: ${var.schema}
+          - name: PG_SCHEMA
+            value: ${var.schema}
+          - name: DATABRICKS_WAREHOUSE_ID
+            value_from: sql-warehouse
+          - name: LAKEBASE_PROJECT
+            value: ${var.lakebase_project}
+          - name: LAKEBASE_BRANCH
+            value: ${var.lakebase_branch}
+          - name: LAKEBASE_ENDPOINT
+            value: ${var.lakebase_branch}/endpoints/primary
+          - name: REFRESH_JOB_ID
+            value: ${resources.jobs.refresh.id}
+          - name: BOOTSTRAP_ADMINS
+            value: ${var.bootstrap_admins}
+      resources:
+        - name: sql-warehouse
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+        - name: postgres
+          postgres:
+            branch: ${var.lakebase_branch}
+            database: ${var.lakebase_database}
+            permission: CAN_CONNECT_AND_CREATE
+        - name: refresh-job
+          job:
+            id: ${resources.jobs.refresh.id}
+            permission: CAN_MANAGE_RUN
+
+targets:
+  default:
+    default: true
+    mode: production
+    workspace:
+      host: https://fevm-serverless-stable-bico5u.cloud.databricks.com
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}
